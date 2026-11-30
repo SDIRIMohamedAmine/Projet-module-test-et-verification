@@ -226,6 +226,53 @@ def _check_expect(
     return False, f"Type de vérification inconnu : {etype}"
 
 
+FAILURE_STATE_ELEMENTS = 80
+# Messages visibles (erreurs, alertes, validation) et texte de la page lors d'un échec.
+PAGE_MESSAGES_JS = r"""() => {
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+    const clean = text => (text || '').trim().replace(/\s+/g, ' ');
+    const messages = [];
+    document.querySelectorAll(
+        '[role=alert], [role=status], [aria-live], .error, .errors, .alert, .invalid-feedback, ' +
+        '.text-danger, .toast, .notification, .flash, .message, .warning, .warn, [class*=error], [class*=Error]'
+    ).forEach(el => {
+        const text = clean(el.innerText).slice(0, 200);
+        if (text && visible(el) && !messages.includes(text)) messages.push(text);
+    });
+    const invalid = [...document.querySelectorAll('input, textarea, select')]
+        .filter(el => visible(el) && (el.matches(':invalid') || el.getAttribute('aria-invalid') === 'true'))
+        .map(el => clean(el.getAttribute('name') || el.id || el.getAttribute('placeholder') || el.type)
+            + (el.validationMessage ? ' : ' + el.validationMessage : ''));
+    return {
+        messages: messages.slice(0, 10),
+        invalid_fields: invalid.slice(0, 10),
+        visible_text: clean(document.body && document.body.innerText).slice(0, 1500),
+    };
+}"""
+
+
+def _failure_page_state(page, secrets: list[str]) -> dict | None:
+    """Relève l'état réel de la page lors d'un échec, pour l'analyse et la correction par l'IA."""
+    from .explorer import EXTRACT_ELEMENTS_JS
+
+    try:
+        elements = page.evaluate(EXTRACT_ELEMENTS_JS)[:FAILURE_STATE_ELEMENTS]
+        state = {"url": page.url, "title": page.title(), "elements": elements, **page.evaluate(PAGE_MESSAGES_JS)}
+    except Exception:  # noqa: BLE001 — page fermée ou indisponible
+        return None
+
+    def masked(value):
+        if isinstance(value, str):
+            return mask_secrets(value, secrets)
+        if isinstance(value, list):
+            return [masked(item) for item in value]
+        if isinstance(value, dict):
+            return {key: masked(item) for key, item in value.items()}
+        return value
+
+    return masked(state)
+
+
 def _perform_action(page, action: str, locator, value: str) -> int | None:
     """Réalise l'action, retourne le statut HTTP de la dernière navigation si pertinent."""
     timeout = STEP_TIMEOUT_MS
@@ -262,7 +309,8 @@ def _perform_action(page, action: str, locator, value: str) -> int | None:
     raise ValueError(f"Action inconnue : {action}")
 
 
-def execute_campaign(campaign_id: int) -> None:
+def execute_campaign(campaign_id: int, scenario_ids=None) -> None:
+    """Exécute les scénarios approuvés, ou seulement ceux de scenario_ids s'il est fourni."""
     from flask import current_app
     from playwright.sync_api import sync_playwright
 
@@ -270,11 +318,10 @@ def execute_campaign(campaign_id: int) -> None:
     if not campaign:
         return
 
-    scenarios = (
-        TestScenario.query.filter_by(campaign_id=campaign_id, approval_status="approved")
-        .order_by(TestScenario.id)
-        .all()
-    )
+    query = TestScenario.query.filter_by(campaign_id=campaign_id, approval_status="approved")
+    if scenario_ids:
+        query = query.filter(TestScenario.id.in_(scenario_ids))
+    scenarios = query.order_by(TestScenario.id).all()
     # nettoie les anciens résultats
     for sc in scenarios:
         if sc.result:
@@ -344,7 +391,7 @@ def execute_campaign(campaign_id: int) -> None:
     )
     db.session.commit()
 
-    _run_analysis(campaign_id)
+    _run_analysis(campaign_id, [sc.id for sc in scenarios])
 
 
 def _execute_scenario(
@@ -519,6 +566,8 @@ def _execute_scenario(
                 except Exception:  # noqa: BLE001 — page ou cible indisponible
                     pass
 
+        page_state = _failure_page_state(page, secrets) if outcome_status in ("FAILED", "ERROR") else None
+
         # capture par étape
         screenshot_rel = None
         if not secrets:
@@ -543,6 +592,7 @@ def _execute_scenario(
                 mask_secrets(message, secrets)[:650],
                 expect.get("type") if expect else None,
                 screenshot_rel,
+                page_state,
             )
         )
         db.session.commit()
@@ -630,7 +680,7 @@ def _save_recordings(context, scenario_dir, result):
         )
 
 
-def _run_analysis(campaign_id: int) -> None:
+def _run_analysis(campaign_id: int, scenario_ids=None) -> None:
     """FR-36 : analyse IA présentée comme hypothèse, pas comme preuve."""
     from . import agent
 
@@ -644,6 +694,7 @@ def _run_analysis(campaign_id: int) -> None:
         .filter(
             TestScenario.campaign_id == campaign_id,
             TestResult.status.in_(["FAILED", "ERROR", "BLOCKED"]),
+            *([TestResult.scenario_id.in_(scenario_ids)] if scenario_ids is not None else []),
         )
         .all()
     )
@@ -654,7 +705,10 @@ def _run_analysis(campaign_id: int) -> None:
                     "scenario": result.scenario.title,
                     "status": result.status,
                     "summary": result.actual_result,
-                    "steps": result.step_outcomes,
+                    "steps": [
+                        {key: value for key, value in step.items() if key not in ("page_state", "screenshot")}
+                        for step in result.step_outcomes or []
+                    ],
                 },
                 ensure_ascii=False,
             )

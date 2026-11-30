@@ -14,9 +14,10 @@ class StepOutcome:
     message: str = ""
     expect_type: str | None = None
     screenshot: str | None = None
+    page_state: dict | None = None  # état de la page au moment d'un échec (URL, titre, contrôles visibles)
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "step_order": self.step_order,
             "action": self.action,
             "status": self.status,
@@ -24,6 +25,9 @@ class StepOutcome:
             "expect_type": self.expect_type,
             "screenshot": self.screenshot,
         }
+        if self.page_state:
+            data["page_state"] = self.page_state
+        return data
 
 
 @dataclass

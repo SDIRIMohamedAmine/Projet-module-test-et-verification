@@ -1,4 +1,5 @@
 """API exécution et résultats."""
+import json
 from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request, send_file
@@ -19,11 +20,20 @@ def start_execution(campaign_id):
     if campaign.status in ("exploring", "generating", "executing"):
         return jsonify({"error": f"Une tâche est déjà en cours ({campaign.status})"}), 409
 
+    body = request.get_json(silent=True) or {}
+    scenario_ids = body.get("scenario_ids")
+    if scenario_ids is not None and (
+        not isinstance(scenario_ids, list) or not scenario_ids
+        or any(type(item) is not int for item in scenario_ids)
+    ):
+        return jsonify({"error": "scenario_ids doit être une liste d’identifiants."}), 400
     approved = [
         s
         for s in campaign.scenarios
-        if s.approval_status == "approved" and s.steps
+        if s.approval_status == "approved" and s.steps and (scenario_ids is None or s.id in scenario_ids)
     ]
+    if scenario_ids is not None and len(approved) != len(set(scenario_ids)):
+        return jsonify({"error": "Approuvez d’abord le scénario à relancer."}), 409
     if not approved:
         return jsonify({"error": "Aucun scénario approuvé à exécuter"}), 409
     for scenario in approved:
@@ -38,8 +48,19 @@ def start_execution(campaign_id):
     campaign.error_message = None
     db.session.commit()
 
-    run_in_background(current_app._get_current_object(), campaign_id, execute_campaign)
+    selected = [s.id for s in approved] if scenario_ids is not None else None
+    run_in_background(
+        current_app._get_current_object(), campaign_id, lambda cid: execute_campaign(cid, selected)
+    )
     return jsonify({"status": "queued", "approved_scenarios": len(approved)}), 202
+
+
+def _analysis(raw):
+    try:
+        data = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 @bp.get("/campaigns/<int:campaign_id>/results")
@@ -60,7 +81,7 @@ def get_results(campaign_id):
             "actual_result": r.actual_result,
             "error_summary": r.error_summary,
             "step_outcomes": r.step_outcomes or [],
-            "analysis": r.analysis,
+            "analysis": _analysis(r.analysis),
             "started_at": r.started_at.isoformat() if r.started_at else None,
             "finished_at": r.finished_at.isoformat() if r.finished_at else None,
             "evidences": [

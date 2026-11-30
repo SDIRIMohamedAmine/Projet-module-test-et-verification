@@ -3,6 +3,8 @@ from flask import Blueprint, jsonify, request
 
 from ..models import TestScenario, TestStep, db
 from ..services.scenario_generator import FALLBACK_STRATEGIES, VALID_ACTIONS, VALID_EXPECTS, VALID_STRATEGIES
+from ..services import agent
+from ..services.scenario_repair import RepairError, repair_scenario
 from ..services.scenario_validation import saved_scenario_errors
 
 bp = Blueprint("scenarios", __name__)
@@ -168,6 +170,25 @@ def set_approval(scenario_id):
     scenario.approval_status = status
     db.session.commit()
     return jsonify(_scenario_dict(scenario, detail=True))
+
+
+@bp.post("/scenarios/<int:scenario_id>/repair")
+def repair(scenario_id):
+    """Propose une correction des étapes à partir du dernier échec ; ne modifie rien."""
+    scenario = db.session.get(TestScenario, scenario_id)
+    if not scenario or scenario.approval_status == "deleted":
+        return jsonify({"error": "Scénario introuvable"}), 404
+    if scenario.campaign.status in ("exploring", "generating", "executing"):
+        return jsonify({"error": f"Une tâche est en cours ({scenario.campaign.status})"}), 409
+    instruction = (request.get_json(silent=True) or {}).get("instruction") or ""
+    if not isinstance(instruction, str):
+        return jsonify({"error": "Instruction invalide."}), 400
+    try:
+        return jsonify(repair_scenario(scenario, instruction.strip()[:1000]))
+    except RepairError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except agent.AgentError as exc:
+        return jsonify({"error": f"Correction IA impossible : {exc}"}), 502
 
 
 @bp.delete("/scenarios/<int:scenario_id>")
