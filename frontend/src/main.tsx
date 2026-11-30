@@ -16,7 +16,17 @@ type Page = {
   id: number; title: string; url: string; exploration_status: string
   discovered_elements: unknown[]; console_errors: unknown[]; failed_requests: unknown[]
 }
+type Proposal = { id: number; title: string; objective: string; expected_result: string; prerequisites: string }
+type GenerationMode = 'objective' | 'proposals'
 type Campaign = {
+  configuration_snapshot?: {
+    generation_mode?: GenerationMode
+    repository?: {
+      kind?: 'github' | 'local'; url?: string; path?: string; revision?: string; files?: string[]
+      line_ranges?: Record<string, [number, number][]>; map_files?: string[]; map_entries?: number; facts?: number
+    }
+    proposals?: Proposal[]
+  }
   id: number; target_application_id: number; objective: string | null; status: string
   task_stage: string; task_message: string; task_progress: number; error_message: string | null
   created_at: string
@@ -35,6 +45,35 @@ type Result = { status: string; actual_result: string; step_outcomes: Outcome[]
   analysis: { explanation?: string; hypothesis?: string } | null
   evidences: { id: number; type: string }[] }
 type Results = { executed: number; success_rate: number; counts: Record<string, number>; by_scenario: Record<number, Result> }
+type EditableStep = {
+  action: string; target?: { strategy: string; value: string; fallback?: { strategy: string; value: string } }
+  value?: string; expect?: { type: string; value: string } | null; expected_observation?: string | null
+}
+type Repair = {
+  scenario_id: number; diagnosis: 'test' | 'application' | 'unknown'; explanation: string; changes: string[]
+  original_steps: EditableStep[]; steps: EditableStep[]; validation_errors: string[]; unchanged: boolean
+}
+const diagnosisLabels: Record<Repair['diagnosis'], string> = {
+  test: 'Défaut du test', application: 'Défaut probable de l’application', unknown: 'Origine indéterminée',
+}
+
+function stepText(step: EditableStep) {
+  const target = step.target?.value ? ` ${step.target.strategy}:${step.target.value}` : ''
+  const value = step.value ? ` « ${step.value} »` : ''
+  const expect = step.expect ? ` → ${step.expect.type}${step.expect.value ? ` ${step.expect.value}` : ''}` : ''
+  return `${step.action}${target}${value}${expect}`
+}
+
+function RepairDiff({ repair }: { repair: Repair }) {
+  const before = repair.original_steps.map(stepText)
+  const after = repair.steps.map(stepText)
+  return <div className="diff">
+    <div><strong>Avant</strong><ol>{before.map((text, index) =>
+      <li key={index} className={after[index] === text ? '' : 'removed'}>{text}</li>)}</ol></div>
+    <div><strong>Après</strong><ol>{after.map((text, index) =>
+      <li key={index} className={before[index] === text ? '' : 'added'}>{text}</li>)}</ol></div>
+  </div>
+}
 
 async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch('/api' + path, {
@@ -99,7 +138,13 @@ function App() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [editingScenario, setEditingScenario] = useState<number | null>(null)
+  const [generationMode, setGenerationMode] = useState<GenerationMode>('objective')
+  const [selectedProposals, setSelectedProposals] = useState<number[]>([])
   const [refresh, setRefresh] = useState(0)
+  const [repairs, setRepairs] = useState<Record<number, Repair>>({})
+  const [repairing, setRepairing] = useState<number | null>(null)
+  const [repairNotes, setRepairNotes] = useState<Record<number, string>>({})
+  const [repairDrafts, setRepairDrafts] = useState<Record<number, string>>({})
 
   async function run(work: () => Promise<void>) {
     setBusy(true)
@@ -162,6 +207,8 @@ function App() {
     setScenarios([])
     setResults(null)
     setEditingScenario(null)
+    setSelectedProposals([])
+    setRepairs({})
     setTab('exploration')
   }
 
@@ -257,16 +304,21 @@ function App() {
     if (!target) return
     const form = new FormData(event.currentTarget)
     await run(async () => {
-      const created = await api<Campaign>(`/targets/${target.id}/campaigns`, 'POST', { objective: input(form, 'objective') })
+      const created = await api<Campaign>(`/targets/${target.id}/campaigns`, 'POST', {
+        objective: input(form, 'objective'),
+        repository_url: input(form, 'repository_url'),
+        source_path: input(form, 'source_path'),
+        generation_mode: generationMode,
+      })
       clearCampaign()
       setCampaign(created)
     })
   }
 
-  async function start(action: string) {
+  async function start(action: string, body?: unknown) {
     if (!campaignId) return
     await run(async () => {
-      await api(`/campaigns/${campaignId}/${action}`, 'POST')
+      await api(`/campaigns/${campaignId}/${action}`, 'POST', body)
       setCampaign(await api<Campaign>(`/campaigns/${campaignId}`))
       setRefresh(value => value + 1)
       if (action === 'generate-scenarios') setTab('scenarios')
@@ -295,12 +347,49 @@ function App() {
     })
   }
 
+  function dropRepair(scenarioId: number) {
+    setRepairs(({ [scenarioId]: _, ...rest }) => rest)
+  }
+
+  async function requestRepair(scenarioId: number) {
+    setRepairing(scenarioId)
+    try {
+      await run(async () => {
+        const proposal = await api<Repair>(`/scenarios/${scenarioId}/repair`, 'POST',
+          { instruction: repairNotes[scenarioId] ?? '' })
+        setRepairs(current => ({ ...current, [scenarioId]: proposal }))
+        const steps = proposal.unchanged ? proposal.original_steps : proposal.steps
+        setRepairDrafts(current => ({ ...current, [scenarioId]: JSON.stringify(steps, null, 2) }))
+      })
+    } finally { setRepairing(null) }
+  }
+
+  async function applyRepair(repair: Repair, rerun: boolean) {
+    await run(async () => {
+      let steps: unknown
+      try { steps = JSON.parse(repairDrafts[repair.scenario_id] ?? '') }
+      catch { throw new Error('Les étapes doivent être un tableau JSON valide.') }
+      await api(`/scenarios/${repair.scenario_id}`, 'PUT', { steps })
+      await api(`/scenarios/${repair.scenario_id}/approval`, 'POST', { status: 'approved' })
+      dropRepair(repair.scenario_id)
+      if (rerun && campaignId) {
+        await api(`/campaigns/${campaignId}/execute`, 'POST', { scenario_ids: [repair.scenario_id] })
+        setCampaign(await api<Campaign>(`/campaigns/${campaignId}`))
+      }
+      setRefresh(value => value + 1)
+    })
+  }
+
   const projectDraft = editor === 'project-edit' ? project : null
   const targetDraft = editor === 'target-edit' ? target : null
   const credentialNames = target?.credential_names ?? []
   const locked = busy || isRunning
   const approvals = scenarios.filter(s => s.approval_status === 'approved').length
   const hasInvalidApproval = scenarios.some(s => s.approval_status === 'approved' && s.validation_errors?.length)
+  const source = campaign?.configuration_snapshot
+  const repository = source?.repository
+  const proposals = source?.proposals ?? []
+  const proposalMode = source?.generation_mode === 'proposals'
 
   return <>
     <header className="top"><div className="brand"><span className="mark" aria-hidden="true">▣</span> Agent E2E</div></header>
@@ -366,25 +455,74 @@ function App() {
           {target && !campaign && <section className="panel"><h2>Nouvelle campagne</h2>
             <form onSubmit={createCampaign}>
               {credentialNames.length > 0 && <p className="muted">Variables disponibles · {credentialNames.map(name => <code key={name}> {'{' + name + '}'}</code>)}</p>}
-              <label>Objectif facultatif<textarea name="objective" placeholder="Vérifier la validation du formulaire d’inscription" /></label>
+              <label>Mode de génération<select value={generationMode}
+                onChange={event => setGenerationMode(event.target.value as GenerationMode)}>
+                <option value="objective">À partir de mon objectif</option>
+                <option value="proposals">Proposer des scénarios à partir du code source</option>
+              </select></label>
+              <p className="muted">Code source {generationMode === 'objective' ? '(facultatif)' : '(dépôt ou dossier requis)'} :
+                renseignez un dépôt GitHub public <em>ou</em> un dossier local.</p>
+              <label>Dépôt GitHub public
+                <input name="repository_url" type="url" placeholder="https://github.com/organisation/projet" />
+              </label>
+              <label>Dossier local du code
+                <input name="source_path" placeholder="D:\sites\boutique" />
+              </label>
+              {generationMode === 'objective' &&
+                <label>Objectif facultatif<textarea name="objective" placeholder="Vérifier la validation du formulaire d’inscription" /></label>}
               <button className="primary" disabled={busy}>Créer la campagne</button>
             </form></section>}
           {campaign && <>
             <section className="panel">
               <div className="between"><h2>Campagne #{campaign.id}</h2><span className="pill">{label(campaign.status)}</span></div>
               {campaign.objective && <p>{campaign.objective}</p>}
-              <p role="status" className="muted">{campaign.task_message}</p>
+              {repository && <details>
+                <summary>{repository.kind === 'local' ? 'Source locale' : 'Source GitHub'}
+                  {repository.revision && <code> {repository.revision.slice(0, 12)}</code>}</summary>
+                <p className="break">{repository.kind === 'local' ? repository.path : repository.url}</p>
+                {repository.map_entries !== undefined && <p className="muted">
+                  Carte du code : {repository.map_entries} élément(s) dans {repository.map_files?.length ?? 0} fichier(s)
+                  · {repository.facts ?? 0} fait(s) vérifié(s)</p>}
+                {repository.files?.length ? <ul>{repository.files.map(file => <li key={file}>
+                  <code>{file}</code>
+                  {repository.line_ranges?.[file]?.map(([start, end]) => <small key={start}> · L{start}–{end}</small>)}
+                </li>)}</ul> : null}
+              </details>}
+              {campaign.task_message !== campaign.error_message &&
+                <p role="status" className="muted">{campaign.task_message}</p>}
               {isRunning && <progress aria-label="Progression de la campagne" max="100" value={campaign.task_progress} />}
-              {campaign.error_message && <p className="alert">{campaign.error_message}</p>}
+              {campaign.error_message && <p role="alert" className="alert">{campaign.error_message}</p>}
               <div className="actions">
                 {['created', 'failed'].includes(campaign.status) && <button className="primary" disabled={locked} onClick={() => void start('explore')}>Explorer la cible</button>}
                 {['explored', 'failed'].includes(campaign.status) && pages.length > 0 && scenarios.length === 0 &&
-                  <button className="primary" disabled={locked} onClick={() => void start('generate-scenarios')}>Générer les scénarios</button>}
+                  (proposalMode
+                    ? proposals.length === 0 && <button className="primary" disabled={locked}
+                      onClick={() => void start('propose-scenarios')}>Proposer des scénarios</button>
+                    : <button className="primary" disabled={locked}
+                      onClick={() => void start('generate-scenarios')}>Générer les scénarios</button>)}
                 {approvals > 0 && ['scenarios_ready', 'completed', 'failed'].includes(campaign.status) &&
                   <button className="primary" disabled={locked || hasInvalidApproval} onClick={() => void start('execute')}>Exécuter les scénarios approuvés ({approvals})</button>}
                 <button disabled={busy} onClick={clearCampaign}>Nouvelle campagne</button>
               </div>
             </section>
+            {proposalMode && proposals.length > 0 && scenarios.length === 0 &&
+              ['explored', 'failed'].includes(campaign.status) && <section className="panel">
+                <h2>Propositions du dépôt</h2>
+                <p className="muted">Choisissez jusqu’à trois tests à transformer en étapes Playwright.</p>
+                {proposals.map(proposal => <article key={proposal.id} className="item">
+                  <label className="check"><input type="checkbox" checked={selectedProposals.includes(proposal.id)}
+                    disabled={locked || (selectedProposals.length === 3 && !selectedProposals.includes(proposal.id))}
+                    onChange={event => {
+                      const checked = event.target.checked
+                      setSelectedProposals(ids => checked ? [...ids, proposal.id] : ids.filter(id => id !== proposal.id))
+                    }} />{proposal.title}</label>
+                  <p>{proposal.objective}</p>
+                  <p className="muted">Résultat attendu · {proposal.expected_result}</p>
+                  {proposal.prerequisites && <p className="muted">Prérequis · {proposal.prerequisites}</p>}
+                </article>)}
+                <button className="primary" disabled={locked || selectedProposals.length === 0}
+                  onClick={() => void start('generate-scenarios', { proposal_ids: selectedProposals })}>Générer la sélection</button>
+              </section>}
             <nav className="tabs" aria-label="Détails de la campagne">
               {[['exploration', 'Exploration'], ['scenarios', 'Scénarios'], ['results', 'Résultats']].map(([key, title]) =>
                 <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{title}</button>)}
@@ -456,6 +594,47 @@ function App() {
                     <li key={step.step_order}>{step.status} · {step.action} · {step.message}</li>)}</ol></details>
                   <div className="actions">{result.evidences.map(evidence => <a key={evidence.id} target="_blank" rel="noreferrer"
                     href={`/api/evidences/${evidence.id}/file`}>{evidence.type} #{evidence.id}</a>)}</div>
+                  {result.status !== 'PASSED' && scenarios.some(s => String(s.id) === id) &&
+                    <div className="repair-request">
+                      <label>Instructions pour l’IA (facultatif)
+                        <textarea rows={2} value={repairNotes[Number(id)] ?? ''} disabled={locked}
+                          placeholder="Ex. : le formulaire admin utilise le champ e-mail ; soumettre avec la touche Entrée"
+                          onChange={event => {
+                            const note = event.target.value
+                            setRepairNotes(current => ({ ...current, [Number(id)]: note }))
+                          }} /></label>
+                      <div className="actions"><button className="primary" disabled={locked}
+                        onClick={() => void requestRepair(Number(id))}>
+                        {repairing === Number(id) ? 'Analyse de l’erreur…'
+                          : repairs[Number(id)] ? 'Nouvelle proposition' : 'Corriger avec l’IA'}</button></div>
+                    </div>}
+                  {repairs[Number(id)] && (repair => <div className="repair" aria-label="Proposition de correction">
+                    <div className="between"><strong>Proposition de l’IA</strong>
+                      <span className="pill">{diagnosisLabels[repair.diagnosis]}</span></div>
+                    {repair.explanation && <p>{repair.explanation}</p>}
+                    {repair.unchanged
+                      ? <p className="muted">L’IA n’a pas proposé de modification. Modifiez les étapes ci-dessous ou
+                        ajoutez une instruction puis demandez une nouvelle proposition.</p>
+                      : <>
+                        {repair.changes.length > 0 && <ul>{repair.changes.map(change => <li key={change}>{change}</li>)}</ul>}
+                        <RepairDiff repair={repair} />
+                      </>}
+                    {repair.validation_errors.length > 0 && <div className="alert">
+                      <strong>Points à vérifier avant application</strong>
+                      <ul>{repair.validation_errors.map(issue => <li key={issue}>{issue}</li>)}</ul></div>}
+                    <label>Étapes à appliquer (JSON modifiable)
+                      <textarea className="code" rows={14} value={repairDrafts[repair.scenario_id] ?? ''} disabled={locked}
+                        onChange={event => {
+                          const draft = event.target.value
+                          setRepairDrafts(current => ({ ...current, [repair.scenario_id]: draft }))
+                        }} /></label>
+                    <div className="actions">
+                      <button className="primary" disabled={locked} onClick={() => void applyRepair(repair, true)}>
+                        Appliquer et relancer</button>
+                      <button disabled={locked} onClick={() => void applyRepair(repair, false)}>Appliquer</button>
+                      <button disabled={locked} onClick={() => dropRepair(repair.scenario_id)}>Ignorer</button>
+                    </div>
+                  </div>)(repairs[Number(id)])}
                 </article>)}
               </>}
             </section>}
